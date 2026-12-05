@@ -3,7 +3,6 @@ package com.valuation.indian_stock_service.service;
 import com.microsoft.playwright.*;
 import com.valuation.indian_stock_service.controller.CompanyController;
 import com.valuation.indian_stock_service.model.JobStatusResponse;
-import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 
 import java.io.ByteArrayInputStream;
@@ -14,7 +13,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -45,100 +46,168 @@ public class CompanyAnnualReportFinderService {
     return null;
   }
 
-  @Async
+  public void downloadAnnualReport(String companyName) {
+    downloadAnnualReportStatus(companyName);
+  }
 
+  public JobStatusResponse downloadAnnualReportStatus(String companyName) {
+    Set<String> failureReasons = new LinkedHashSet<>();
+    Set<String> availableYears = new HashSet<>();
+    int downloadedReports = 0;
 
-  public int downloadAnnualReport(String companyName) {
-    // Initialize the Playwright engine
     try (Playwright playwright = Playwright.create()) {
-      // Launching a headless Chromium browser instance
       Browser browser = playwright.chromium().launch(new BrowserType.LaunchOptions().setHeadless(false));
       BrowserContext context = browser.newContext();
       Page page = context.newPage();
 
-      // Navigate to the NSE corporate filing page for annual reports
       String url = "https://www.nseindia.com/companies-listing/corporate-filings-annual-reports";
-
-      // Emulating a realistic user-agent to prevent bot blocks
       page.navigate(url);
-      // Wait for page to load completely
-      // We will specify to Playwright the element we are waiting for
       page.waitForSelector("#ARCompanyInput");
 
-      // Enter the company name in the search box and submit the form
       page.locator("#ARCompanyInput").fill(companyName);
       page.locator("#annualReportFilter_equities").click();
-
-      // Wait for the table with the annual reports to load
       page.waitForSelector("#CFannualreportEquityTable");
-
-      // Prepare to loop over the 5 latest annual reports
       page.waitForSelector("#CFannualreportEquityTable > tbody > tr");
-      // Grab all the rows in the tbody
+
       Locator rows = page.locator("#CFannualreportEquityTable > tbody > tr");
       int rowCount = rows.count();
-      Set<String> seenYears = new HashSet<>();
-      int targetYears = Math.min(5, rowCount); // in case a company has less than 5 years worth of annual reports
+      Set<String> processedYears = new HashSet<>();
 
-      // Loop over the table rows for the target years
-      for (int i = 0; seenYears.size() < targetYears; i++) {
-        Locator currentRow = rows.nth(i);
-        String toYear = currentRow.locator("> td").nth(2).textContent().trim(); // fetching the year to label the file
-        if (seenYears.contains(toYear)) {
-          continue;
-        }
-        seenYears.add(toYear);
+      for (int i = 0; i < rowCount && downloadedReports < 5; i++) {
+        try {
+          Locator currentRow = rows.nth(i);
+          String toYear = currentRow.locator("td").nth(2).textContent().trim();
+          if (toYear.isEmpty()) {
+            continue;
+          }
 
-        Locator downloadLink = currentRow.locator("> td").nth(3).locator("a").first();
+          if (!processedYears.add(toYear)) {
+            continue;
+          }
+          availableYears.add(toYear);
 
-        // Extract the absolute URL directly from the link's href attribute
-        String fileUrl = (String) downloadLink.evaluate("node => node.href");
+          Locator downloadLink = currentRow.locator("td").nth(3).locator("a").first();
+          String fileUrl = (String) downloadLink.evaluate("node => node.href");
 
-        // Safety check: If for some reason the link is empty, skip this row
-        if (fileUrl == null || fileUrl.isEmpty()) {
-          LOG.warning("No valid URL found in row for year " + toYear);
-          continue;
-        }
+          if (fileUrl == null || fileUrl.isEmpty()) {
+            String reason = "No download link was available for report year " + toYear;
+            failureReasons.add(reason);
+            LOG.warning(reason);
+            continue;
+          }
 
-        // 1. Download the file bytes first, regardless of format
-        APIResponse apiResponse = page.request().get(fileUrl);
+          APIResponse apiResponse = page.request().get(fileUrl);
+          if (!apiResponse.ok()) {
+            String reason = "The NSE download failed for report year " + toYear
+              + " with HTTP status " + apiResponse.status();
+            failureReasons.add(reason);
+            LOG.warning(reason);
+            continue;
+          }
 
-        if (apiResponse.ok()) {
           byte[] fileBytes = apiResponse.body();
-
-          // 2. Check if the file is a zip or pdf
           String contentType = apiResponse.headers().get("content-type");
+          String normalizedContentType = contentType == null
+            ? ""
+            : contentType.toLowerCase().split(";")[0].trim();
           byte[] pdfBytes;
 
-          if (contentType != null && contentType.equalsIgnoreCase("application/zip")) {
-            // Extract the PDF from the zip
-            pdfBytes = extractDataFromZip(fileBytes);
-          } else if (contentType != null && contentType.equalsIgnoreCase("application/pdf")) {
+          if ("application/zip".equals(normalizedContentType)) {
+            try {
+              pdfBytes = extractDataFromZip(fileBytes);
+            } catch (IOException e) {
+              String reason = "The ZIP archive for report year " + toYear
+                + " could not be read: " + e.getMessage();
+              failureReasons.add(reason);
+              LOG.warning(reason);
+              continue;
+            }
+          } else if ("application/pdf".equals(normalizedContentType)) {
             pdfBytes = fileBytes;
           } else {
-            LOG.warning("Unsupported content type: " + contentType);
-            continue; // skip this iteration and move to the next report
+            String reason = "The report for year " + toYear
+              + " had an unsupported content type: " + (contentType == null ? "missing" : contentType);
+            failureReasons.add(reason);
+            LOG.warning(reason);
+            continue;
           }
 
-          // 3. Save the PDF to the local filesystem
-          Path outputPath = Paths.get("src/main/resources/reports/" + companyName + "_Annual_Report_" + toYear + ".pdf");
-          Files.createDirectories(outputPath.getParent()); // Ensure the directory exists
+          if (pdfBytes.length == 0) {
+            String reason = "The downloaded report for year " + toYear + " was empty";
+            failureReasons.add(reason);
+            LOG.warning(reason);
+            continue;
+          }
+
+          Path outputPath = Paths.get("src/main/resources/reports/"
+            + companyName + "_Annual_Report_" + toYear + ".pdf");
+          Files.createDirectories(outputPath.getParent());
           try (InputStream is = new ByteArrayInputStream(pdfBytes)) {
             Files.copy(is, outputPath, StandardCopyOption.REPLACE_EXISTING);
+            downloadedReports++;
             LOG.info("Saved annual report for " + companyName + " for year " + toYear);
+          } catch (IOException e) {
+            String reason = "The report for year " + toYear + " could not be saved: " + e.getMessage();
+            failureReasons.add(reason);
+            LOG.warning(reason);
           }
-
-        } else {
-          LOG.warning("Failed to download file for " + companyName + " for year " + toYear + ". Status: " + apiResponse.status());
-
+        } catch (RuntimeException e) {
+          String reason = "A report row could not be processed: " + e.getMessage();
+          failureReasons.add(reason);
+          LOG.warning(reason);
         }
-
       }
-      return seenYears.size();
-    } catch (IOException e) {
-      LOG.severe("IOException occurred: " + e.getMessage());
-      return 0;
+
+      browser.close();
+    } catch (Exception e) {
+      String reason = "The NSE annual-report service could not be accessed: " + e.getMessage();
+      failureReasons.add(reason);
+      LOG.severe(reason);
     }
+
+    return buildAnnualReportStatus(companyName, downloadedReports, availableYears, failureReasons);
+  }
+
+  private JobStatusResponse buildAnnualReportStatus(
+    String companyName,
+    int downloadedReports,
+    Set<String> availableYears,
+    Set<String> failureReasons
+  ) {
+    Map<String, Object> details = new HashMap<>();
+    details.put("downloadedReports", downloadedReports);
+    details.put("requiredReports", 5);
+    details.put("availableEntries", availableYears.size());
+    details.put("dcfCalculationAllowed", downloadedReports == 5);
+
+    if (downloadedReports == 5) {
+      return new JobStatusResponse(
+        null,
+        "COMPLETED",
+        "5 annual reports were obtained for " + companyName + ".",
+        details
+      );
+    }
+
+    if (availableYears.size() < 5) {
+      failureReasons.add("The NSE website returned only " + availableYears.size()
+        + " distinct annual-report entries for " + companyName + "; fewer than the required 5.");
+    } else if (downloadedReports < 5) {
+      failureReasons.add(downloadedReports
+        + " reports could be downloaded from 5 or more available NSE entries.");
+    }
+
+    String reasons = failureReasons.isEmpty()
+      ? "The required reports were not available."
+      : String.join("; ", failureReasons);
+
+    details.put("reason", reasons);
+
+    String message = "Only " + downloadedReports
+      + " of 5 reports were obtained. Reason: " + reasons
+      + " DCF Calculation cannot be done.";
+
+    return new JobStatusResponse(null, "INCOMPLETE", message, details);
   }
 
   // method to extract data from zip files

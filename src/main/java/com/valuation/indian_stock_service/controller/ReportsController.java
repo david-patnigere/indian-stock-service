@@ -1,5 +1,6 @@
 package com.valuation.indian_stock_service.controller;
 
+import com.valuation.indian_stock_service.model.JobStatusResponse;
 import com.valuation.indian_stock_service.service.CompanyAnnualReportFinderService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
@@ -22,16 +23,16 @@ public class ReportsController {
   public ReportsController(CompanyAnnualReportFinderService carfs) { this.carfs = carfs; }
 
   @GetMapping("/in/reports/{companyName}")
-  public ResponseEntity<Integer> fetchReports(@PathVariable String companyName) {
-    try {
-      LOG.info("Fetching Annual Reports for Company: " + companyName);
-      int count = carfs.downloadAnnualReport(companyName);
-      LOG.info(count + " Annual Reports fetched successfully for Company: " + companyName);
-      return new ResponseEntity<>(count, org.springframework.http.HttpStatus.OK);
+  public ResponseEntity<JobStatusResponse> fetchReports(@PathVariable String companyName) {
+    LOG.info("Fetching Annual Reports for Company: " + companyName);
+    JobStatusResponse status = carfs.downloadAnnualReportStatus(companyName);
+
+    if ("INCOMPLETE".equals(status.getStatus())) {
+      LOG.warning(status.getMessage());
+    } else {
+      LOG.info(status.getMessage());
     }
-    catch (Exception e) {
-      LOG.severe("Error occurred while fetching annual reports for Company: " + companyName);
-      return new ResponseEntity<>(0, HttpStatus.INTERNAL_SERVER_ERROR);
-    }
+
+    return new ResponseEntity<>(status, HttpStatus.OK);
   }
 }
